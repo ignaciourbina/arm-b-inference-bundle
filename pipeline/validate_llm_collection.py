@@ -122,6 +122,42 @@ SERVER_SIGNATURES = {
         "lanes": 4,
         "flags": "reasoning=on;budget=256;quant=Q8_0;temp=1.0;harness=strict",
     },
+    # arm_b_local_p6cache_a100: B1 seeds 131-200 on SeaWulf A100 (parent
+    # ops/seawulf/ext/b1_ext_a100.sbatch, job 2471397). Code = parent f49d496,
+    # weights sha256 e049411c (Apr E2B). Same flags as "local-llama"; one
+    # server per GPU, one run at a time per server.
+    "seawulf-a100-b1-ext": {
+        "backend": "llama-server CUDA build-a100 (llama.cpp 1844325) on SeaWulf 2x A100-80GB",
+        "n_parallel": 6,
+        "ctx_size": 24576,
+        "ctx_per_slot": 4096,
+        "cache_reuse": 256,
+        "ubatch": 512,
+        "flags": "--jinja --reasoning off --flash-attn on --cache-type-k/v q8_0;code=f49d496;weights=e049411c",
+    },
+    # collection_main_a100: B3 seeds 101-200 on SeaWulf A100 (parent
+    # ops/seawulf/ext/b3_ext_a100.sbatch, job 2471398). Code = parent b260947,
+    # weights sha256 996d0877 (r0715). Budget 256 inferred for B3, set here.
+    "seawulf-a100-b3-ext": {
+        "backend": "llama-server CUDA build-a100 (llama.cpp 1844325) on SeaWulf 2x A100-80GB, r0715 weights",
+        "n_parallel": 12,
+        "ctx_size": 49152,
+        "ctx_per_slot": 4096,
+        "lanes": 4,
+        "flags": "reasoning on, budget 256;--jinja --flash-attn on --cache-type-k/v q8_0;code=b260947;weights=996d0877",
+    },
+    # c_local_glm47f: GLM-4.7-Flash (Arm C's model) served locally on SeaWulf
+    # A100, seeds 1-200 (parent ops/seawulf/c_local_glm47f.sbatch, job
+    # 2466872). A new arm, not more of Arm C: Bedrock's serving stack differs.
+    "seawulf-a100-glm-local": {
+        "backend": "llama-server CUDA build-a100 (llama.cpp 1844325) on SeaWulf 2x A100-80GB, unsloth GLM-4.7-Flash Q8_0",
+        "n_parallel": 6,
+        "ctx_size": 245760,
+        "ctx_per_slot": 40960,
+        "cache_reuse": 256,
+        "lanes": 4,
+        "flags": "--jinja --reasoning off;tool_choice=required;query_cap=6;extra_rounds=4;force_terminal_final=1;temp=0.3",
+    },
     # B3 (ledger RUNS.md): desktop Sprint-16 collection_main, refreshed
     # (Jul-15) E2B weights, 12 slots; reasoning on (budget not stamped).
     "local-llama-r0715-p12": {
