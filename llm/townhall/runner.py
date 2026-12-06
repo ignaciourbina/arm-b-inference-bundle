@@ -18,6 +18,7 @@ import os
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import cast
 
 import numpy as np
 
@@ -25,15 +26,22 @@ from agora.agents import Agent  # type: ignore[import-untyped]
 from agora.considerations import ArgumentPool  # type: ignore[import-untyped]
 from llm.harness import resolve_harness_profile
 from llm.client import LLMClient
-from llm.engine import AgenticLLMEngine
+from llm.engine import (
+    AgenticLLMEngine,
+    EmptyRepertoireError,
+    NoRandom,
+    NoRandomDrawError,
+)
 from llm.harness import BaselineHarness, ToolCallHarness, _voice_user_msg
+from llm.provenance import collect as collect_provenance
 from llm.influence_scale import (
     INFLUENCE_LIKERT_FALLBACK,
     format_influence_likert,
 )
 from llm.scenario_loader import load_builtin
-from llm.townhall.compositions import COMPOSITION_NAMES, resolve_composition
+from llm.townhall.compositions import COMPOSITION_NAMES
 from llm.townhall.data_loader import build_agents
+from llm.townhall.initial_state import INITIAL_STATE_MODES, initial_state_for_run
 from llm.townhall.history import (
     AgentSnapshot,
     EvaluateEvent,
@@ -73,8 +81,11 @@ def _server_props(base_url: str) -> dict:
         with urllib.request.urlopen(f"{base_url}/props", timeout=5) as resp:
             props = json.load(resp)
         gen = props.get("default_generation_settings", {}) or {}
+        model_path = props.get("model_path")
         return {
-            "model_path": props.get("model_path"),
+            # File name only: the full path carries the home or scratch
+            # directory, and with it a user name (Sprint 24).
+            "model_path": Path(model_path).name if model_path else model_path,
             "total_slots": props.get("total_slots"),
             "n_ctx_slot": gen.get("n_ctx"),
         }
@@ -123,6 +134,9 @@ def run_round(
     def _safe_voice(a):
         try:
             return engine.voice(a, pool, rng)
+        except (EmptyRepertoireError, NoRandomDrawError):
+            # Design failures, not harness hiccups: the run must stop (Sprint 24).
+            raise
         except Exception as e:
             print(f"    [warn] voice failed for {a.id}: {e}; using fallback", flush=True)
             if a.weights:
@@ -308,11 +322,18 @@ def run_townhall(
     composition: str | None = None,
     resume: bool = False,
     prompt_variant: str = "control",
+    initial_state: str = "auto",
 ) -> TownHallRecord:
     """Execute a complete town hall deliberation.
 
     Parameters
     ----------
+    initial_state
+        Where the starting agents come from (Sprint 24): "store" reads the
+        initial-state store (`llm/townhall/initial_state.py`), "build" draws
+        them at run time, "auto" uses the store for the paper's design
+        (empirical init, 6 agents, one of the three rooms) and fails for a
+        seed the store does not hold.
     scenario_path
         Optional explicit scenario JSON (overrides `topic` for loading).
         Use for external scenarios like the Polis crossover scenario.
@@ -326,8 +347,6 @@ def run_townhall(
         Optional suffix for output filenames (e.g., "cb060_s42") so
         multi-run sweeps don't overwrite each other.
     """
-    from llm.townhall.data_loader import build_empirical_agents
-
     if output_dir is None:
         output_dir = TRACES_DIR
 
@@ -350,20 +369,25 @@ def run_townhall(
 
     # 2. Build agents
     if empirical_init:
-        comp_dict = resolve_composition(composition, n_agents=n_agents)
-        agents, profiles = build_empirical_agents(
+        agents, profiles, initial_stamp = initial_state_for_run(
             pool,
-            n=n_agents,
+            room=composition,
             seed=seed,
+            n_agents=n_agents,
+            mode=initial_state,
+            scenario_path=scenario_path,
             profiles_path=profiles_path,
             theta_path=theta_path,
-            composition=comp_dict,
         )
         print(f"  Profiles: {n_agents} agents from Ising stratification "
               f"(composition={composition or 'empirical-default'}, "
-              f"voting pattern = profile-derived weights)")
+              f"voting pattern = profile-derived weights, "
+              f"initial state from {initial_stamp['source']})")
     else:
+        if initial_state == "store":
+            raise ValueError("initial_state='store' needs --empirical-init")
         agents, profiles = build_agents(pool, topic, n_agents, seed)
+        initial_stamp = {"source": "build_agents_demographics", "seed": seed}
         print(f"  Profiles loaded: "
               f"{sum(1 for p in profiles if p['stance']=='Pro')} Pro, "
               f"{sum(1 for p in profiles if p['stance']=='Con')} Con")
@@ -425,6 +449,11 @@ def run_townhall(
     engine = AgenticLLMEngine(client=client, confirmation_bias=confirmation_bias)
     engine._harness = harness
 
+    # Provenance before any LLM call: a run against a local server without
+    # the launcher's weights hash, server command and reasoning setting stops
+    # here (llm/provenance.py, Sprint 24).
+    provenance = collect_provenance(client)
+
     # 4. Initialize or resume record
     tag_infix = f"_{run_tag}" if run_tag else ""
     checkpoint_path = output_dir / f"townhall_{topic}{tag_infix}_checkpoint.json"
@@ -452,6 +481,14 @@ def run_townhall(
         mismatches = [
             (k, v, ck.get(k)) for k, v in _checks
             if v is not None and k in ck and ck.get(k) != v
+        ]
+        # Sprint 24: a resumed run must keep its starting state and its
+        # weights, server, sampling, hardware and code. Checked even when the
+        # checkpoint lacks the key, as on the parent repo's main.
+        mismatches += [
+            (k, v, ck.get(k)) for k, v in (
+                ("initial_state", initial_stamp), ("provenance", provenance),
+            ) if ck.get(k) != v
         ]
         if mismatches:
             raise ValueError(
@@ -498,6 +535,11 @@ def run_townhall(
                 "harness_profile": resolve_harness_profile(
                     getattr(client, "model", "")
                 ),
+                # Sprint 24: where the starting state came from, and what
+                # produced the run (llm/townhall/initial_state.py,
+                # llm/provenance.py).
+                "initial_state": initial_stamp,
+                "provenance": provenance,
             },
             profiles=profiles,
             scenario={
@@ -528,7 +570,10 @@ def run_townhall(
         print(f"  [RESUME] All {n_rounds} rounds already in checkpoint; skipping to save.")
     for r in range(start_round, n_rounds + 1):
         calls_before = client._seq
-        round_record = run_round(r, agents, pool, engine, np.random.default_rng(seed + r), calls_before, parallel=parallel)
+        # No random draws after setup in the LLM arm (Sprint 24): any use of
+        # the round generator fails the run.
+        round_record = run_round(r, agents, pool, engine, cast(np.random.Generator, NoRandom()),
+                                 calls_before, parallel=parallel)
         record.rounds.append(round_record)
         record.add_snapshot(snapshot_agents(agents, pool))
         # Flush after each round so data survives crashes
@@ -627,6 +672,12 @@ def main() -> None:
         help="If a checkpoint exists for this run-tag, load it and continue "
              "from the next unfinished round (config must match).",
     )
+    parser.add_argument(
+        "--initial-state", choices=INITIAL_STATE_MODES, default="auto",
+        help="Starting agents: 'store' reads llm/townhall/initial_states/, 'build' "
+             "draws them at run time, 'auto' (default) uses the store for the "
+             "paper's design (Sprint 24).",
+    )
     args = parser.parse_args()
 
     run_townhall(
@@ -646,6 +697,7 @@ def main() -> None:
         composition=args.composition,
         resume=args.resume,
         prompt_variant=args.prompt_variant,
+        initial_state=args.initial_state,
     )
 
 

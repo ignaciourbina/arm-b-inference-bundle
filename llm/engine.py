@@ -29,6 +29,32 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+class EmptyRepertoireError(RuntimeError):
+    """An agent with no considerations was asked to voice (Sprint 24).
+
+    The engine used to voice a random consideration here. The LLM arm now
+    draws no random numbers after setup, so the run fails instead.
+    """
+
+
+class NoRandomDrawError(RuntimeError):
+    """Something in the LLM arm tried to draw a random number after setup."""
+
+
+class NoRandom:
+    """Stands in for the round generator in the LLM arm (Sprint 24).
+
+    The starting state comes from the initial-state store; after that the LLM
+    arm has no random draws. Any use of this object fails the run, so a draw
+    cannot creep back in unnoticed.
+    """
+
+    def __getattr__(self, name: str):
+        raise NoRandomDrawError(
+            f"the LLM arm drew a random number (rng.{name}); none is allowed after setup"
+        )
+
+
 def _run_async(coro):
     """Run an async coroutine from sync context, handling existing loops."""
     try:
@@ -81,8 +107,9 @@ class AgenticLLMEngine(CognitiveEngine):
         self, agent: Agent, pool: ArgumentPool, rng: Generator
     ) -> str | None:
         if not agent.weights:
-            ids = pool.all_ids()
-            return str(rng.choice(ids))
+            raise EmptyRepertoireError(
+                f"{agent.id}/voice: empty repertoire; the random fallback was removed in Sprint 24"
+            )
 
         result = _run_async(self._harness.voice(agent, pool))
         if result.get("skip") is True:
