@@ -1,4 +1,7 @@
-"""Sprint 24: initial-state store, no random draws in the LLM arm, provenance."""
+"""Sprint 24 backport: initial-state store, no random draws in the LLM arm, provenance.
+
+The store tests run against this commit's own population code, so they show
+that the store reproduces the starting states this code builds."""
 
 from __future__ import annotations
 
@@ -66,11 +69,10 @@ def test_agents_from_store_equal_agents_built_at_run_time(pool, seed):
     assert json.loads(json.dumps(built_profiles)) == stored_profiles
 
 
-def test_store_snapshot_is_written_like_both_runners(pool):
-    from llm.townhall import rule_based_runner, runner
+def test_store_snapshot_is_written_like_the_runner(pool):
+    from llm.townhall import runner
     agents, _ = ist.agents_from_entry(ist.load_entry("symmetric_n6", 9)[1])
     assert ist.snapshot(agents, pool) == runner.snapshot_agents(agents, pool)
-    assert ist.snapshot(agents, pool) == rule_based_runner.snapshot_agents(agents, pool)
 
 
 def test_auto_mode_refuses_a_seed_outside_the_store(pool):
@@ -106,18 +108,6 @@ def test_record_check_accepts_its_entry_and_catches_a_change(pool):
     assert "round-0 snapshot differs from the store entry" in ist.check_record_against_store(rec)
     rec["config"]["initial_state"] = {"source": "build", "seed": 12}
     assert ist.check_record_against_store(rec)[0].startswith("config.initial_state=")
-
-
-@pytest.mark.skipif(
-    not (REPO / "pipeline/run_comparable_rule_based_n6_t8.py").exists(),
-    reason="the bundle has no rule-arm runner")
-def test_a4_runner_refuses_seeds_beyond_the_store(tmp_path):
-    out = subprocess.run(
-        [sys.executable, str(REPO / "pipeline/run_comparable_rule_based_n6_t8.py"),
-         "--reps", "400", "--output-dir", str(tmp_path)],
-        capture_output=True, text=True, cwd=REPO, check=False)
-    assert out.returncode != 0
-    assert "outside the initial-state store" in out.stderr
 
 
 # --------------------------------------------------------------------------
@@ -217,3 +207,60 @@ def test_cloud_runs_need_no_weights_hash():
              "sampling": {"api_flavor": "openai-cloud", "temperature": 1.0},
              "server": {"backend": "openai-cloud"}}
     assert provenance.missing_fields(block, llm=True) == []
+
+
+def test_runner_cli_prints_the_marker_and_exits_3_without_provenance(tmp_path):
+    import os
+
+    env = {k: v for k, v in os.environ.items() if k not in provenance.REQUIRED_LOCAL_ENV}
+    env["PYTHONPATH"] = f"{REPO}:{REPO / 'agora/src'}"
+    out = subprocess.run(
+        [sys.executable, "-m", "llm.townhall.runner", "--agents", "6", "--rounds", "1",
+         "--seed", "1", "--composition", "polarized_n6", "--empirical-init",
+         "--scenario-path", str(ist.DEFAULT_SCENARIO),
+         "--profiles-path", str(ist.DEFAULT_PROFILES), "--theta-path", str(ist.DEFAULT_THETA),
+         "--output-dir", str(tmp_path)],
+        capture_output=True, text=True, cwd=REPO, env=env, check=False)
+    assert out.returncode == 3
+    assert "[FATAL-DESIGN] ProvenanceError" in out.stdout
+
+
+def _local_provenance_env(monkeypatch, gpu: str) -> None:
+    monkeypatch.setenv("LLM_WEIGHTS_SHA256", "996d0877" + "0" * 56)
+    monkeypatch.setenv("LLM_SERVER_CMD", "llama-server -np 12")
+    monkeypatch.setenv("LLM_REASONING", "on")
+    monkeypatch.setenv("LLM_GPU", gpu)
+    monkeypatch.setattr(provenance, "_fetch_props",
+                        lambda url: {"build_info": "b1844325", "total_slots": 12})
+
+
+def test_resume_under_other_weights_stops_the_run(tmp_path, monkeypatch):
+    from llm.townhall import runner
+    from llm.townhall.history import TownHallRecord
+
+    assert provenance.ResumeMismatchError in runner.DESIGN_ERRORS
+    _local_provenance_env(monkeypatch, "2x NVIDIA A100, driver 550")
+    tag = "s24_resume_s1"
+    _, _, stamp = ist.initial_state_for_run(
+        load_scenario(ist.DEFAULT_SCENARIO), room="polarized_n6", seed=1, n_agents=6,
+        scenario_path=ist.DEFAULT_SCENARIO)
+    earlier = provenance.collect(LLMClient(max_tokens=512, temperature=0.3))
+    earlier["weights"]["sha256"] = "e049411c" + "0" * 56  # other weights
+    TownHallRecord(config={"topic": "minimum_wage_seattle", "n_agents": 6, "n_rounds": 8,
+                           "seed": 1, "initial_state": stamp, "provenance": earlier}
+                   ).to_json(tmp_path / f"townhall_minimum_wage_seattle_{tag}_checkpoint.json")
+    with pytest.raises(provenance.ResumeMismatchError, match="provenance"):
+        runner.run_townhall(topic="minimum_wage_seattle", n_agents=6, n_rounds=8, seed=1,
+                            output_dir=tmp_path, scenario_path=ist.DEFAULT_SCENARIO,
+                            empirical_init=True, profiles_path=ist.DEFAULT_PROFILES,
+                            theta_path=ist.DEFAULT_THETA, run_tag=tag,
+                            composition="polarized_n6", resume=True)
+
+
+def test_hardware_is_recorded_but_not_compared(monkeypatch):
+    _local_provenance_env(monkeypatch, "2x NVIDIA A100, driver 550")
+    a = provenance.collect(LLMClient(max_tokens=512, temperature=0.3))
+    _local_provenance_env(monkeypatch, "2x NVIDIA V100, driver 535")
+    b = provenance.collect(LLMClient(max_tokens=512, temperature=0.3))
+    assert a["hardware"] != b["hardware"]
+    assert provenance.without_hardware(a) == provenance.without_hardware(b)

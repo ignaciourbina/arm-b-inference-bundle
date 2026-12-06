@@ -57,6 +57,27 @@ class ProvenanceError(RuntimeError):
     """A run against a local server is missing provenance the launcher must give."""
 
 
+class ResumeMismatchError(ValueError):
+    """A checkpoint was written under another config, start or provenance.
+
+    Resuming would mix two setups in one run, for example other weights or
+    another server command. Restarting cannot fix it, so the run stops
+    (Sprint 24). Hardware does not count: see `without_hardware`.
+    """
+
+
+# IU, 2026-12-06: differences in hardware (GPU model and count, driver) are
+# recorded but are not a reason to refuse a resume or to split a collection.
+HARDWARE_KEYS = ("hardware",)
+
+
+def without_hardware(block: Any) -> Any:
+    """The provenance block as compared between runs: hardware left out."""
+    if not isinstance(block, dict):
+        return block
+    return {k: v for k, v in block.items() if k not in HARDWARE_KEYS}
+
+
 def strip_paths(value: Any) -> Any:
     """Reduce every absolute path inside strings to its file name."""
     if isinstance(value, str):

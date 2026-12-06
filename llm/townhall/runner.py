@@ -33,6 +33,7 @@ from llm.engine import (
     NoRandomDrawError,
 )
 from llm.harness import BaselineHarness, ToolCallHarness, _voice_user_msg
+from llm.provenance import ProvenanceError, ResumeMismatchError, without_hardware
 from llm.provenance import collect as collect_provenance
 from llm.influence_scale import (
     INFLUENCE_LIKERT_FALLBACK,
@@ -41,7 +42,11 @@ from llm.influence_scale import (
 from llm.scenario_loader import load_builtin
 from llm.townhall.compositions import COMPOSITION_NAMES
 from llm.townhall.data_loader import build_agents
-from llm.townhall.initial_state import INITIAL_STATE_MODES, initial_state_for_run
+from llm.townhall.initial_state import (
+    INITIAL_STATE_MODES,
+    InitialStateError,
+    initial_state_for_run,
+)
 from llm.townhall.history import (
     AgentSnapshot,
     EvaluateEvent,
@@ -50,6 +55,13 @@ from llm.townhall.history import (
     TownHallRecord,
     VoiceEvent,
 )
+
+# Printed when a run fails by design (Sprint 24): missing provenance, a seed
+# outside the initial-state store, an empty repertoire, a random draw in the
+# LLM arm, or a resume against a different setup. Retrying cannot fix those.
+FATAL_MARKER = "[FATAL-DESIGN]"
+DESIGN_ERRORS = (EmptyRepertoireError, NoRandomDrawError, ProvenanceError,
+                 InitialStateError, ResumeMismatchError)
 
 TRACES_DIR = Path(__file__).resolve().parent.parent.parent / "outputs" / "llm_engine"
 
@@ -483,15 +495,16 @@ def run_townhall(
             if v is not None and k in ck and ck.get(k) != v
         ]
         # Sprint 24: a resumed run must keep its starting state and its
-        # weights, server, sampling, hardware and code. Checked even when the
-        # checkpoint lacks the key, as on the parent repo's main.
+        # weights, server, sampling and code; hardware may differ (IU). Checked
+        # even when the checkpoint lacks the key, as on the parent repo's main.
         mismatches += [
             (k, v, ck.get(k)) for k, v in (
-                ("initial_state", initial_stamp), ("provenance", provenance),
-            ) if ck.get(k) != v
+                ("initial_state", initial_stamp),
+                ("provenance", without_hardware(provenance)),
+            ) if (without_hardware(ck.get(k)) if k == "provenance" else ck.get(k)) != v
         ]
         if mismatches:
-            raise ValueError(
+            raise ResumeMismatchError(
                 f"Cannot resume {checkpoint_path.name}: config mismatch: "
                 + ", ".join(f"{k} want={w} got={g}" for k, w, g in mismatches)
             )
@@ -680,6 +693,14 @@ def main() -> None:
     )
     args = parser.parse_args()
 
+    try:
+        _run_from_args(args)
+    except DESIGN_ERRORS as e:
+        print(f"{FATAL_MARKER} {type(e).__name__}: {e}", flush=True)
+        raise SystemExit(3) from e
+
+
+def _run_from_args(args: argparse.Namespace) -> None:
     run_townhall(
         topic=args.topic,
         n_agents=args.agents,
